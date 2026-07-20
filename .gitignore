@@ -1,0 +1,10 @@
+.DS_Store
+/Config.plist
+/Build/
+/Release/
+/AutoWiFi.app/
+/auto_wifi_login.sh
+*.log
+*.log.*
+*.swp
+*.xcuserstate

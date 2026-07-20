@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>SetupCompleted</key>
+    <false/>
+    <key>DHCPLocation</key>
+    <string>Automatic</string>
+    <key>WiFiService</key>
+    <string>Wi-Fi</string>
+    <key>WiFiInterface</key>
+    <string>en0</string>
+    <key>Profiles</key>
+    <array>
+        <dict>
+            <key>SSID</key>
+            <string>CompanyWiFi</string>
+            <key>Location</key>
+            <string>CompanyWiFi Static</string>
+            <key>IPAddress</key>
+            <string>192.0.2.10</string>
+            <key>SubnetMask</key>
+            <string>255.255.255.0</string>
+            <key>Router</key>
+            <string>192.0.2.1</string>
+            <key>DNSPrimary</key>
+            <string>1.1.1.1</string>
+            <key>DNSSecondary</key>
+            <string>8.8.8.8</string>
+            <key>PortalControllerURL</key>
+            <string>https://portal.example.com/auth</string>
+        </dict>
+        <dict>
+            <key>SSID</key>
+            <string>LabWiFi</string>
+            <key>Location</key>
+            <string>LabWiFi Static</string>
+            <key>IPAddress</key>
+            <string>198.51.100.20</string>
+            <key>SubnetMask</key>
+            <string>255.255.255.0</string>
+            <key>Router</key>
+            <string>198.51.100.1</string>
+            <key>DNSPrimary</key>
+            <string>1.1.1.1</string>
+            <key>DNSSecondary</key>
+            <string>8.8.8.8</string>
+            <key>PortalControllerURL</key>
+            <string></string>
+        </dict>
+    </array>
+</dict>
+</plist>

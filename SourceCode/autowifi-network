@@ -1,0 +1,367 @@
+#!/bin/bash
+set -u
+
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+INSTALLED_CONFIG="/Library/Application Support/AutoWiFi/Config.plist"
+CONFIG_FILE="${AUTOWIFI_CONFIG:-$INSTALLED_CONFIG}"
+REQUEST_DIR="/Library/Application Support/AutoWiFi/Requests"
+REQUEST_FILE="$REQUEST_DIR/action"
+PENDING_CONFIG="$REQUEST_DIR/pending-config.plist"
+LOCK_DIR="/var/run/com.kenny.autowifi.network.lock"
+
+log() {
+    /usr/bin/logger -t AutoWiFiNetwork -- "$1"
+}
+
+config_value() {
+    /usr/bin/plutil -extract "$1" raw "$CONFIG_FILE" 2>/dev/null
+}
+
+load_common_config() {
+    [ -r "$CONFIG_FILE" ] || return 78
+    DHCP_LOCATION=$(config_value DHCPLocation) || return 78
+    WIFI_SERVICE=$(config_value WiFiService) || return 78
+    WIFI_INTERFACE=$(config_value WiFiInterface) || return 78
+}
+
+load_common_config || {
+    log "Missing or invalid configuration: $CONFIG_FILE"
+    exit 78
+}
+
+profile_value() {
+    local index="$1" key="$2"
+    config_value "Profiles.$index.$key"
+}
+
+profile_count() {
+    local index=0
+    while profile_value "$index" SSID >/dev/null 2>&1; do
+        index=$((index + 1))
+    done
+    /usr/bin/printf '%s' "$index"
+}
+
+valid_ipv4() {
+    local value="$1" a b c d extra part
+    IFS=. read -r a b c d extra <<EOF
+$value
+EOF
+    [ -z "${extra:-}" ] || return 1
+    for part in "$a" "$b" "$c" "$d"; do
+        case "$part" in ""|*[!0-9]*) return 1 ;; esac
+        [ "$part" -ge 0 ] 2>/dev/null && [ "$part" -le 255 ] 2>/dev/null || return 1
+    done
+}
+
+validate_config_file() (
+    local candidate="$1" count index previous key ssid location previous_ssid previous_location value
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] || return 1
+    /usr/bin/plutil -lint "$candidate" >/dev/null || return 1
+    CONFIG_FILE="$candidate"
+    load_common_config || return 1
+    [ -n "$DHCP_LOCATION" ] && [ -n "$WIFI_SERVICE" ] && [ -n "$WIFI_INTERFACE" ] || return 1
+    count=$(profile_count)
+    index=0
+    while [ "$index" -lt "$count" ]; do
+        for key in SSID Location IPAddress SubnetMask Router DNSPrimary DNSSecondary; do
+            profile_value "$index" "$key" >/dev/null || return 1
+        done
+        ssid=$(profile_value "$index" SSID)
+        location=$(profile_value "$index" Location)
+        [ -n "$ssid" ] && [ -n "$location" ] && [ "$location" != "$DHCP_LOCATION" ] || return 1
+        for key in IPAddress SubnetMask Router DNSPrimary; do
+            value=$(profile_value "$index" "$key")
+            valid_ipv4 "$value" || return 1
+        done
+        value=$(profile_value "$index" DNSSecondary)
+        [ -z "$value" ] || valid_ipv4 "$value" || return 1
+        previous=0
+        while [ "$previous" -lt "$index" ]; do
+            previous_ssid=$(profile_value "$previous" SSID)
+            previous_location=$(profile_value "$previous" Location)
+            [ "$ssid" != "$previous_ssid" ] && [ "$location" != "$previous_location" ] || return 1
+            previous=$((previous + 1))
+        done
+        index=$((index + 1))
+    done
+)
+
+location_exists() {
+    /usr/sbin/networksetup -listlocations | /usr/bin/grep -Fxq "$1"
+}
+
+configure_config_file() (
+    local candidate="$1" original_location="$2" count index=0 location ip mask router dns_primary dns_secondary
+    CONFIG_FILE="$candidate"
+    load_common_config || return 1
+    count=$(profile_count)
+    location_exists "$DHCP_LOCATION" || /usr/sbin/networksetup -createlocation "$DHCP_LOCATION" populate
+    while [ "$index" -lt "$count" ]; do
+        location=$(profile_value "$index" Location)
+        ip=$(profile_value "$index" IPAddress)
+        mask=$(profile_value "$index" SubnetMask)
+        router=$(profile_value "$index" Router)
+        dns_primary=$(profile_value "$index" DNSPrimary)
+        dns_secondary=$(profile_value "$index" DNSSecondary)
+        location_exists "$location" || /usr/sbin/networksetup -createlocation "$location" populate
+        /usr/sbin/networksetup -switchtolocation "$location" >/dev/null
+        /usr/sbin/networksetup -setmanual "$WIFI_SERVICE" "$ip" "$mask" "$router"
+        if [ -n "$dns_secondary" ]; then
+            /usr/sbin/networksetup -setdnsservers "$WIFI_SERVICE" "$dns_primary" "$dns_secondary"
+        else
+            /usr/sbin/networksetup -setdnsservers "$WIFI_SERVICE" "$dns_primary"
+        fi
+        /usr/sbin/networksetup -setwebproxystate "$WIFI_SERVICE" off
+        /usr/sbin/networksetup -setsecurewebproxystate "$WIFI_SERVICE" off
+        /usr/sbin/networksetup -setsocksfirewallproxystate "$WIFI_SERVICE" off
+        index=$((index + 1))
+    done
+    /usr/sbin/networksetup -switchtolocation "$DHCP_LOCATION" >/dev/null
+    /usr/sbin/networksetup -setdhcp "$WIFI_SERVICE"
+    /usr/sbin/networksetup -setdnsservers "$WIFI_SERVICE" Empty
+    /usr/sbin/networksetup -setwebproxystate "$WIFI_SERVICE" off
+    /usr/sbin/networksetup -setsecurewebproxystate "$WIFI_SERVICE" off
+    /usr/sbin/networksetup -setsocksfirewallproxystate "$WIFI_SERVICE" off
+    location_exists "$original_location" && /usr/sbin/networksetup -switchtolocation "$original_location" >/dev/null
+)
+
+config_has_location() {
+    local file="$1" wanted="$2" saved="$CONFIG_FILE" count index=0 location
+    CONFIG_FILE="$file"
+    count=$(profile_count)
+    while [ "$index" -lt "$count" ]; do
+        location=$(profile_value "$index" Location)
+        if [ "$location" = "$wanted" ]; then
+            CONFIG_FILE="$saved"
+            return 0
+        fi
+        index=$((index + 1))
+    done
+    CONFIG_FILE="$saved"
+    return 1
+}
+
+apply_pending_config() {
+    local previous_config="$REQUEST_DIR/previous-config.plist" original_location old_count index=0 old_location
+    validate_config_file "$PENDING_CONFIG" || {
+        log "Rejected invalid pending configuration"
+        /bin/rm -f "$PENDING_CONFIG"
+        return 78
+    }
+    /bin/cp "$INSTALLED_CONFIG" "$previous_config" || return 1
+    original_location=$(current_location)
+    configure_config_file "$PENDING_CONFIG" "$original_location" || {
+        log "Failed to configure pending network profiles"
+        /bin/rm -f "$PENDING_CONFIG" "$previous_config"
+        return 1
+    }
+    /usr/bin/install -o root -g wheel -m 644 "$PENDING_CONFIG" "$INSTALLED_CONFIG" || return 1
+    /bin/rm -f "$PENDING_CONFIG"
+    CONFIG_FILE="$INSTALLED_CONFIG"
+    load_common_config || return 78
+    reconcile || true
+
+    CONFIG_FILE="$previous_config"
+    old_count=$(profile_count)
+    while [ "$index" -lt "$old_count" ]; do
+        old_location=$(profile_value "$index" Location)
+        if [[ "$old_location" == "AutoWiFi - "* ]] && ! config_has_location "$INSTALLED_CONFIG" "$old_location"; then
+            /usr/sbin/networksetup -deletelocation "$old_location" >/dev/null 2>&1 || true
+        fi
+        index=$((index + 1))
+    done
+    CONFIG_FILE="$INSTALLED_CONFIG"
+    /bin/rm -f "$previous_config"
+    log "Applied AutoWiFi profile configuration"
+}
+
+find_profile_index() {
+    local wanted_ssid="$1" count index ssid
+    count=$(profile_count)
+    index=0
+    while [ "$index" -lt "$count" ]; do
+        ssid=$(profile_value "$index" SSID) || return 1
+        if [ "$ssid" = "$wanted_ssid" ]; then
+            /usr/bin/printf '%s' "$index"
+            return 0
+        fi
+        index=$((index + 1))
+    done
+    return 1
+}
+
+get_ssid() {
+    local ssid="" raw=""
+    if raw=$(/usr/sbin/networksetup -getairportnetwork "$WIFI_INTERFACE" 2>/dev/null); then
+        ssid=$(/usr/bin/printf '%s' "$raw" | /usr/bin/sed -E 's/^Current (Wi-Fi|AirPort) Network: //')
+    fi
+    case "$ssid" in
+        ""|"You are not associated with an AirPort network."|"Wi-Fi power is currently off.") ssid="" ;;
+    esac
+
+    if [ -z "$ssid" ]; then
+        ssid=$(/usr/sbin/system_profiler SPAirPortDataType 2>/dev/null \
+            | /usr/bin/awk '/Current Network Information:/{found=1; next} found && /^ {12}[^ ]/{gsub(/^ +| *:$/,"",$0); print; exit}')
+    fi
+    /usr/bin/printf '%s' "$ssid"
+}
+
+current_location() {
+    /usr/sbin/networksetup -getcurrentlocation 2>/dev/null
+}
+
+network_info_value() {
+    local key="$1"
+    /usr/sbin/networksetup -getinfo "$WIFI_SERVICE" 2>/dev/null \
+        | /usr/bin/awk -F': ' -v key="$key" '$1 == key { print $2; exit }'
+}
+
+ipv4_mode() {
+    if /usr/sbin/networksetup -getinfo "$WIFI_SERVICE" 2>/dev/null | /usr/bin/grep -q '^Manual Configuration'; then
+        /usr/bin/printf 'manual'
+    elif /usr/sbin/networksetup -getinfo "$WIFI_SERVICE" 2>/dev/null | /usr/bin/grep -q '^DHCP Configuration'; then
+        /usr/bin/printf 'dhcp'
+    else
+        /usr/bin/printf 'unknown'
+    fi
+}
+
+print_status() {
+    local ssid location mode ip router profile_index=""
+    ssid=$(get_ssid)
+    location=$(current_location)
+    mode=$(ipv4_mode)
+    ip=$(network_info_value "IP address")
+    router=$(network_info_value "Router")
+    profile_index=$(find_profile_index "$ssid" 2>/dev/null || true)
+    /usr/bin/printf 'ssid=%s\nlocation=%s\nipv4_mode=%s\nip_address=%s\nrouter=%s\nprofile_index=%s\n' \
+        "$ssid" "$location" "$mode" "$ip" "$router" "$profile_index"
+}
+
+verify_static() {
+    local index="$1" location ip router
+    location=$(profile_value "$index" Location) || return 1
+    ip=$(profile_value "$index" IPAddress) || return 1
+    router=$(profile_value "$index" Router) || return 1
+    [ "$(current_location)" = "$location" ] || return 1
+    [ "$(ipv4_mode)" = "manual" ] || return 1
+    [ "$(network_info_value "IP address")" = "$ip" ] || return 1
+    [ "$(network_info_value "Router")" = "$router" ] || return 1
+}
+
+verify_dhcp() {
+    [ "$(current_location)" = "$DHCP_LOCATION" ] || return 1
+    [ "$(ipv4_mode)" = "dhcp" ] || return 1
+}
+
+switch_location() {
+    local target="$1" mode="$2" profile_index="${3:-}" current changed=false
+    current=$(current_location)
+
+    if [ "$current" != "$target" ]; then
+        changed=true
+        log "Switching network location: $current -> $target"
+        /usr/sbin/networksetup -switchtolocation "$target" >/dev/null || {
+            log "Failed to switch network location to $target"
+            return 1
+        }
+        /bin/sleep 2
+    fi
+
+    if [ "$mode" = "static" ]; then
+        verify_static "$profile_index" || {
+            log "Static profile verification failed: $target"
+            return 2
+        }
+    else
+        verify_dhcp || {
+            log "DHCP location verification failed"
+            return 2
+        }
+    fi
+    [ "$changed" = true ] && log "Network location ready: $target"
+    return 0
+}
+
+switch_profile() {
+    local index="$1" location
+    location=$(profile_value "$index" Location) || return 78
+    switch_location "$location" static "$index"
+}
+
+reconcile() {
+    local ssid="" index="" i
+    for i in 1 2 3 4 5 6; do
+        ssid=$(get_ssid)
+        [ -n "$ssid" ] && break
+        /bin/sleep 1
+    done
+
+    if [ -z "$ssid" ]; then
+        log "SSID unavailable; leaving network location unchanged"
+        return 3
+    fi
+
+    if index=$(find_profile_index "$ssid"); then
+        switch_profile "$index"
+    else
+        switch_location "$DHCP_LOCATION" dhcp
+    fi
+}
+
+consume_request() {
+    local request=""
+    if [ -f "$REQUEST_FILE" ]; then
+        request=$(/usr/bin/head -n 1 "$REQUEST_FILE" 2>/dev/null || true)
+        /bin/rm -f "$REQUEST_FILE"
+    fi
+    case "$request" in
+        reconcile|apply-config|company|dhcp) /usr/bin/printf '%s' "$request" ;;
+        "") ;;
+        *) log "Rejected invalid request: $request" ;;
+    esac
+}
+
+main() {
+    local command="${1:-reconcile}"
+
+    if [ "$command" = "status" ]; then
+        print_status
+        return 0
+    fi
+
+    if [ "${EUID:-$(/usr/bin/id -u)}" -ne 0 ]; then
+        /bin/echo "This action requires root privileges." >&2
+        return 77
+    fi
+
+    case "$command" in
+        reconcile|company|dhcp) ;;
+        *) /bin/echo "Usage: $0 {reconcile|company|dhcp|status}" >&2; return 64 ;;
+    esac
+
+    if ! /bin/mkdir "$LOCK_DIR" 2>/dev/null; then
+        log "Another network reconciliation is already running"
+        return 75
+    fi
+    trap '/bin/rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+
+    if [ "$command" = "reconcile" ]; then
+        local request
+        request=$(consume_request)
+        case "$request" in
+            apply-config) apply_pending_config ;;
+            company) switch_profile 0 ;;
+            dhcp) switch_location "$DHCP_LOCATION" dhcp ;;
+            *) reconcile ;;
+        esac
+    elif [ "$command" = "company" ]; then
+        switch_profile 0
+    else
+        switch_location "$DHCP_LOCATION" dhcp
+    fi
+}
+
+main "$@"
